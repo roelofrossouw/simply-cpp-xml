@@ -1,0 +1,149 @@
+# simply-cpp-xml
+
+C++20 reading of XML, through ranges that feel like the standard library's, on
+[libxml2](https://gitlab.gnome.org/GNOME/libxml2) (the parser PostgreSQL, the GNOME desktop and much
+of Linux use), and the CSS declarations of a `style="..."` attribute. sc-graphics reads SVG with it
+into an `sc::graphics::drawing`, sc-office reads Word and Excel files' XML with it, and sc-html2pdf
+reads style attributes. It was part of sc-web until sc-web 4.0.0; sc-web keeps XML as JSON.
+
+**Documentation:** the [simply-cpp wiki](https://github.com/roelofrossouw/simply-cpp/wiki) has an [XML guide](https://github.com/roelofrossouw/simply-cpp/wiki/XML) and the [sc-xml reference](https://github.com/roelofrossouw/simply-cpp/wiki/Reference-sc-xml), plus [getting started](https://github.com/roelofrossouw/simply-cpp/wiki/Getting-Started) for the whole suite.
+
+## Usage
+
+```cmake
+find_package(sc-xml CONFIG REQUIRED)
+
+target_link_libraries(myapp PRIVATE sc::sc-xml-shared)
+```
+
+```cpp
+#include <sc/xml/xml.h>
+
+const auto doc = sc::xml::document::load("drawing.svg");   // or parse(text); sc::xml::error says where it's wrong
+const auto svg = doc.root();
+svg.name();                                     // "svg", without a namespace prefix
+svg.is("svg");                                  // the same, as a check
+// Attributes by key, as a map; children and text through calls:
+svg["width"];                                   // an attribute by key: "200", or empty when it has none
+svg.attribute("width");                         // std::optional<std::string_view>, to tell missing from empty
+svg.attribute("height", "100");                 // or with a fallback
+svg.contains("viewBox");
+for (const auto &[name, value]: svg.attributes()) { /* in document order */ }
+for (const auto child: svg.children()) { /* elements only: no text or comments */ }
+for (const auto rect: svg.children("rect")) { /* by name */ }
+const auto children = svg.children();           // a std::ranges::forward_range
+std::ranges::find_if(children, [](const auto &e) { return e.attribute("id") == "logo"; });
+svg.child("title")->text();                     // all the text inside, entities decoded
+use["xlink:href"];                              // a prefixed attribute, by its name as written
+```
+
+### Styles
+
+`element.style()` parses its `style="..."` attribute, and `sc::xml::style{text}` any CSS
+declarations, into something read like a `std::map`:
+
+```cpp
+#include <sc/xml/style.h>   // xml.h includes it
+
+const auto style = rect.style();       // empty when it has no style attribute
+style["fill"];                         // "#2a6f97", or empty
+style.contains("stroke");
+style.value("stroke");                 // std::optional, to tell missing from empty
+for (const auto &[name, value]: style) { /* in order */ }
+```
+
+Property names are case-insensitive, as CSS's are (kept lowercased); values stay as written,
+trimmed. A `;` inside quotes or parentheses doesn't end a declaration, so
+`url(data:image/png;base64,...)` stays whole; comments are dropped, `!important` comes off the
+value, and a property given twice keeps its last value.
+
+### Lifetimes
+
+An element is a cheap handle that keeps its document alive, and so are the iterators, so the
+names and values it gives (`std::string_view`s into the document) stay valid while you hold one.
+Called on a temporary element or style, the same accessors give `std::string` copies instead, so
+`load(file).root().name()` and `el.style()["fill"] == "red"` are safe too.
+
+### Safety
+
+**Safe by default:** parsing never fetches anything, over the network or from
+a file (no external DTD or entity), and libxml2 limits how far a document's
+own entities may expand. Those entities, the predefined ones and character
+references are decoded in text and values; text in another encoding comes as
+UTF-8.
+
+## XML as JSON
+
+`xml_json.h` turns a document into compact JSON text, written straight from libxml2's tree: keys in
+a fixed order, numbers as written, so the same document and options always give the same bytes.
+sc-phplib's `SC\Xml::toJson()` and sc-pglib's `sc_xml_to_jsonb()` both use it, so a SOAP reply
+converted in PHP and a stored one converted in SQL match.
+
+## Demo
+
+`sc-xml-read` reads an XML file, or without one a small SVG of its own, and
+shows its root, attributes, children and text. It is installed with the
+runtime package (`simply-cpp-xml`):
+
+<!-- sc-example: examples/sc-xml-read.cpp -->
+```cpp
+sc::console::heading("Parsing");
+const auto doc = file ? sc::xml::document::load(file->get<std::string>())
+                      : sc::xml::document::parse(R"(<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="100">)"
+                                                 R"(<title>A badge &amp; a dot</title>)"
+                                                 R"(<rect width="200" height="100" rx="12" style="fill: steelblue; stroke: none"/>)"
+                                                 R"(<circle cx="50" cy="50" r="20" fill="gold"/>)"
+                                                 R"(<use xlink:href="#dot" x="100"/>)"
+                                                 R"(<text x="90" y="60">simply <tspan font-weight="bold">cpp</tspan></text></svg>)");
+sc::console::step(file ? "auto doc = sc::xml::document::load(file);" : "auto doc = sc::xml::document::parse(svg);");
+const auto root = doc.root();
+SC_SHOW(root.name());
+SC_SHOW(root["width"]);                 // an attribute by key, empty when it has none
+SC_SHOW(root.attribute("depth", "?"));  // or with a fallback; attribute(name) is an optional
+
+sc::console::heading("Attributes: a range of {name, value}");
+for (const auto &[name, value]: root.attributes()) sc::console::note(std::string{name} + " = " + std::string{value});
+
+sc::console::heading("Children: a range of elements");
+for (const auto child: root.children()) sc::console::note(std::string{child.name()} + " on line " + std::to_string(child.line()));
+SC_SHOW(std::ranges::distance(root.children("rect")));                                 // filtered by name
+const auto children = root.children();
+const auto gold = std::ranges::find_if(children, [](const auto &e) { return e.attribute("fill") == "gold"; });
+if (gold != children.end()) SC_SHOW((*gold).name());
+
+sc::console::heading("Text, entities decoded");
+if (const auto title = root.child("title")) SC_SHOW(title->text());
+if (const auto text = root.child("text")) SC_SHOW(text->text());                       // its tspan's text too
+if (const auto use = root.child("use")) SC_SHOW((*use)["xlink:href"]);                 // a prefixed attribute
+
+sc::console::heading("A style attribute, read like a map");
+if (const auto rect = root.child("rect")) {
+    const auto style = rect->style();
+    SC_SHOW(style["fill"]);
+    SC_SHOW(style.contains("stroke"));
+    for (const auto &[name, value]: style) sc::console::note(name + ": " + value);
+}
+
+sc::console::heading("A mistake");
+try {
+    (void) sc::xml::document::parse("<svg><rect></svg>");
+} catch (const sc::xml::error &mistake) {
+    sc::console::note(mistake.what());
+}
+```
+<!-- /sc-example -->
+
+## Building locally
+
+Run `bash scripts/install.sh` to configure, build, test, package and install.
+It needs libxml2: `libxml2-dev` on Ubuntu (installed if missing); the macOS
+SDK has it, so nothing comes from Homebrew.
+
+```bash
+sudo curl -fsSL https://apt.roelof.co.za/setup.sh | bash
+sudo apt -y install simply-cpp-xml-dev
+```
+
+## License
+
+Apache License 2.0 (see `LICENSE` and `NOTICE`).
